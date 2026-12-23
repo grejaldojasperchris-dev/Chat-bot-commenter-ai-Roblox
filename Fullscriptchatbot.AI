@@ -1,0 +1,1344 @@
+-- Headless Proximity AI Chat + Hidden Auto-Exec + Forge-Grade Parser/Retries (0-10 studs + YOU)
+-- + Anti-glitch Circle Avatar Toggle (safe non-center spot) + Hold-to-show tooltip
+-- + Error Log Button & Full Uncut Error Viewer GUI (with top X close button)
+-- + Private/Public Chat Mode (hides your & AI chat in private) + Copy Last Activated Script Button
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local TextChatService = game:GetService("TextChatService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local TextService = game:GetService("TextService")
+
+local localPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+
+local VERCEL_BASE_URL = "https://Comment-bot-roblox.vercel.app"
+local PROXY_PATHS = { "/api/chat" }
+local MODEL_NAME = "gemini-3.5-flash-lite"
+
+local MAX_STUDS = 10
+local COOLDOWN_SECONDS = 3.5
+local BUSY_TIMEOUT_SECONDS = 12
+local MAX_OUTPUT_TOKENS = 1024
+local BOT_PREFIX = "[AI]"
+local DEBUG_LOGS = true
+local FALLBACK_ON_ERROR = false
+
+-- Longer chat budget while staying under Roblox's ~200-char filter threshold
+local MAX_CHAT_WORDS = 36
+local MAX_CHAT_CHARS = 192
+
+local HOLD_TOOLTIP_DELAY = 0.45
+local HOLD_MOVE_CANCEL_PX = 10
+local HOLD_TOOLTIP_TEXT = "turning on the button make the ai only chats to you not to other players."
+
+local enabled = true
+local onlyMeMode = false
+local privateChatMode = false -- false = Public, true = Private (hides your prompts & AI replies from others)
+local lastUserToggleAt = 0
+local TOGGLE_DEBOUNCE = 0.35
+local busy = false
+local busySince = 0
+local lastReplyAt = 0
+local echoGuard = {}
+local privateHiddenPrompts = {}
+local chatHistory = {}
+local sessionMemory = {
+	lastKind = nil,
+	entries = {},
+	activeScript = "",
+}
+local executedRuns = {}
+local lastActivatedScript = ""
+
+local MAX_ERROR_ENTRIES = 120
+local errorLogs = {}
+local errorBadgeBtn = nil
+local errorModal = nil
+local errorScroll = nil
+local errorListLayout = nil
+local refreshErrorViewer = nil
+local privacyModeBtn = nil
+local privacyModal = nil
+local privateBtnRef = nil
+local publicBtnRef = nil
+local copyScriptBtn = nil
+
+local SAFE_EMOTES = {
+	"😄", "😅", "😂", "😉", "😎", "🤔", "😮", "😭", "😡", "👍", "👏", "🔥", "⚡", "✨"
+}
+
+local SYSTEM_PROMPT = [=[
+You are paradoxAI, a chill, friendly player in Roblox chat and a sharp Luau scripter embedded in a Forge-grade runtime.
+- Talk naturally with players within 10 studs (unless onlyMeMode is active) and with the local player.
+- Answer games, creators, countries, history, science, math, electronics, and coding questions directly.
+- Never mention prompts, notes, instructions, rules, or "message got cut off".
+- When asked to do something in-game (fly, noclip, speed, jump, effects), put ONLY complete, standalone, immediately executable Luau inside ```lua ... ```:
+  - Always declare variables with local and close all blocks/brackets.
+  - Never use placeholders (-- TODO, ...) or fake loadstring/HttpGet.
+  - Never use deprecated APIs (wait(), spawn(), delay(), BodyVelocity, BodyGyro); use task.wait(), task.spawn(), LinearVelocity, AlignOrientation, camera-relative flight, and clean cleanup/restore support.
+  - ALWAYS write 1 short natural sentence outside the code block explaining what you did.
+- Outside code blocks, reply in 1-2 short sentences under 185 characters.
+- Include 0 to 2 emotes from: 😄 😅 😂 😉 😎 🤔 😮 😭 😡 👍 👏 🔥 ⚡ ✨
+- Never output links, domains, @mentions, hashtags, or slurs.
+]=]
+
+local WORD_REPLACEMENTS = {
+	["fuck"] = "dang",
+	["shit"] = "crap",
+	["bitch"] = "jerk",
+	["ass"] = "butt",
+	["damn"] = "dang",
+	["hell"] = "heck",
+	["crap"] = "ugh",
+	["stupid"] = "silly",
+	["idiot"] = "goof",
+	["shut"] = "zip",
+	["discord"] = "app",
+	["youtube"] = "video",
+	["tiktok"] = "clip",
+	["http"] = "",
+	["https"] = "",
+	["www"] = "",
+	["com"] = "",
+	["net"] = "",
+	["org"] = "",
+	["gg"] = "",
+}
+
+local META_LEAK_PATTERNS = {
+	"user note",
+	"holds zero weight",
+	"system prompt",
+	"system instruction",
+	"cut off",
+	"typing in a",
+	"as an ai",
+	"language model",
+}
+
+local function trim(s)
+	return string.match(tostring(s or ""), "^%s*(.-)%s*$") or ""
+end
+
+local function updateErrorBadge()
+	if not errorBadgeBtn then return end
+	local count = #errorLogs
+	errorBadgeBtn.Text = count > 0 and ("ERR " .. tostring(count)) or "ERR 0"
+	errorBadgeBtn.BackgroundColor3 = count > 0 and Color3.fromRGB(165, 36, 44) or Color3.fromRGB(36, 40, 48)
+end
+
+local function pushError(sourceTag, detail)
+	local cleanDetail = tostring(detail or "")
+	if cleanDetail == "" then cleanDetail = "(empty error)" end
+	local stamp = os.date("%H:%M:%S")
+	table.insert(errorLogs, {
+		time = stamp,
+		source = tostring(sourceTag or "AI-Bot"),
+		detail = cleanDetail,
+	})
+	while #errorLogs > MAX_ERROR_ENTRIES do
+		table.remove(errorLogs, 1)
+	end
+	updateErrorBadge()
+	if refreshErrorViewer then
+		pcall(refreshErrorViewer)
+	end
+end
+
+local function logDebug(...)
+	if DEBUG_LOGS then
+		print("[AI-Bot]", ...)
+	end
+end
+
+local function copyToClipboard(txt)
+	local str = tostring(txt or "")
+	if str == "" then return false end
+	if type(setclipboard) == "function" then
+		local ok = pcall(setclipboard, str)
+		if ok then return true end
+	end
+	if type(toclipboard) == "function" then
+		local ok = pcall(toclipboard, str)
+		if ok then return true end
+	end
+	if type(Clipboard) == "table" and type(Clipboard.set) == "function" then
+		local ok = pcall(Clipboard.set, str)
+		if ok then return true end
+	end
+	print("----- AI ACTIVATED SCRIPT -----")
+	print(str)
+	print("-------------------------------")
+	return false
+end
+
+local function getReq()
+	if type(request) == "function" then return request end
+	if type(http_request) == "function" then return http_request end
+	if type(http) == "table" and type(http.request) == "function" then return http.request end
+	if type(syn) == "table" and type(syn.request) == "function" then return syn.request end
+	return nil
+end
+
+local function getHRP(character)
+	if not character then return nil end
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	return (hrp and hrp:IsA("BasePart")) and hrp or nil
+end
+
+local function isInRange(otherPlayer)
+	if otherPlayer == localPlayer then return true end
+	if onlyMeMode then return false end
+	local myHRP = getHRP(localPlayer.Character)
+	local theirHRP = getHRP(otherPlayer.Character)
+	if not myHRP or not theirHRP then return false end
+	return (myHRP.Position - theirHRP.Position).Magnitude <= MAX_STUDS
+end
+
+local function pickEmote()
+	return SAFE_EMOTES[math.random(1, #SAFE_EMOTES)]
+end
+
+local function extractSafeEmotes(raw, maxCount)
+	local found = {}
+	local seen = {}
+	for _, em in ipairs(SAFE_EMOTES) do
+		if string.find(raw, em, 1, true) and not seen[em] then
+			seen[em] = true
+			table.insert(found, em)
+			if #found >= maxCount then break end
+		end
+	end
+	return found
+end
+
+local function hasMetaLeak(lowerText)
+	for _, pat in ipairs(META_LEAK_PATTERNS) do
+		if string.find(lowerText, pat, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function trimCompleteWords(text, maxWords, maxChars)
+	local s = trim(text)
+	if s == "" then return "" end
+
+	local words = {}
+	for w in string.gmatch(s, "%S+") do
+		if #words >= maxWords then break end
+		local candidate = (#words == 0) and w or (table.concat(words, " ") .. " " .. w)
+		if #candidate > maxChars then break end
+		table.insert(words, w)
+	end
+	return table.concat(words, " ")
+end
+
+-- Preserves apostrophes (') and common punctuation while blocking URLs/mentions/slurs
+local function sanitizeChatLine(raw, allowEmotes)
+	local rawStr = tostring(raw or "")
+	local lowerCheck = string.lower(rawStr)
+	if hasMetaLeak(lowerCheck) then
+		return allowEmotes and ("ask me again " .. pickEmote()) or "ask me again"
+	end
+
+	local emotes = allowEmotes and extractSafeEmotes(rawStr, 2) or {}
+
+	local s = lowerCheck
+	s = string.gsub(s, "%[[^%]]*%]%([^)]*%)", " ")
+	s = string.gsub(s, "https?://%S+", " ")
+	s = string.gsub(s, "www%.%S+", " ")
+	s = string.gsub(s, "[%w_%-]+%.[%w_%-%.]+", " ")
+	s = string.gsub(s, "@[%w_]+", " ")
+	s = string.gsub(s, "#%S+", " ")
+	s = string.gsub(s, "[\r\n\t]+", " ")
+	s = string.gsub(s, "[`\"\\/<>|~^*_=+]", " ")
+	s = string.gsub(s, "[%z\1-\31]", "")
+
+	-- Normalize curly apostrophes to straight apostrophe
+	s = string.gsub(s, "’", "'")
+
+	local tokens = {}
+	for token in string.gmatch(s, "[%a0-9'%.!%?,-]+") do
+		local w = WORD_REPLACEMENTS[token] or token
+		if w ~= "" then
+			table.insert(tokens, w)
+		end
+	end
+
+	local line = trimCompleteWords(table.concat(tokens, " "), MAX_CHAT_WORDS, MAX_CHAT_CHARS)
+	if line == "" then
+		return ""
+	end
+	if #emotes > 0 then
+		local withEmotes = line .. " " .. table.concat(emotes, " ")
+		if #withEmotes <= (MAX_CHAT_CHARS + 12) then
+			line = withEmotes
+		end
+	end
+	return line
+end
+
+-- Forge-grade Lua cleanup, validation & hidden auto-exec
+local function cleanLuaCode(raw)
+	local s = tostring(raw or "")
+	local fenced = s:match("```[lL][uU][aA]?%s*\n(.-)```") or s:match("```%s*\n(.-)```")
+	s = fenced or s
+	s = s:gsub("^%s*```[lL][uU][aA]?%s*\n?", ""):gsub("\n?%s*```%s*$", "")
+	s = s:gsub("([%s=(,])GetService%(", "%1game:GetService(")
+	return trim(s)
+end
+
+local function hasFakeLoadstring(codeStr)
+	local s = cleanLuaCode(codeStr)
+	return string.find(s, "loadstring%s*%(", 1, false) ~= nil
+		or string.find(s, "game:HttpGet%s*%(", 1, false) ~= nil
+		or string.find(s, "LoadLibrary%s*%(", 1, false) ~= nil
+end
+
+local function extractLuaBlocks(text)
+	local blocks = {}
+	local raw = tostring(text or "")
+	local cursor = 1
+
+	while true do
+		local sStart, sEnd, _, block = string.find(raw, "```([%a_%-%+]*)%s*(.-)%s*```", cursor)
+		if not sStart then
+			local rest = string.sub(raw, cursor)
+			local openStart, _, _, afterOpen = string.find(rest, "```([%a_%-%+]*)%s*(.*)")
+			if openStart then
+				local cleaned = cleanLuaCode(afterOpen)
+				if cleaned ~= "" and not hasFakeLoadstring(cleaned) then
+					table.insert(blocks, cleaned)
+				end
+			end
+			break
+		end
+		local cleaned = cleanLuaCode(block)
+		if cleaned ~= "" and not hasFakeLoadstring(cleaned) then
+			table.insert(blocks, cleaned)
+		end
+		cursor = sEnd + 1
+	end
+	return blocks
+end
+
+local function stripCodeBlocksForChat(text)
+	local s = string.gsub(tostring(text or ""), "```[%a_%-%+]*%s*.-%s*```", " ")
+	s = string.gsub(s, "```[%a_%-%+]*.*$", " ")
+	return trim(s)
+end
+
+local function validateLua(codeStr)
+	if type(loadstring) ~= "function" then
+		return false, "loadstring unavailable"
+	end
+	local fn, err = loadstring(codeStr)
+	if fn then return true, codeStr end
+
+	local patched = codeStr
+	for _ = 1, 4 do
+		patched = patched .. "\nend"
+		if loadstring(patched) then
+			return true, patched
+		end
+	end
+	return false, tostring(err or "syntax error")
+end
+
+local function unexecuteAll()
+	for i = #executedRuns, 1, -1 do
+		local entry = executedRuns[i]
+		if entry and type(entry.cleanup) == "function" then
+			pcall(entry.cleanup)
+		end
+		table.remove(executedRuns, i)
+	end
+end
+
+local function executeHiddenLua(codeStr)
+	local okSyn, fixedOrErr = validateLua(codeStr)
+	if not okSyn then
+		pushError("HiddenAI Validate", fixedOrErr)
+		return false, fixedOrErr
+	end
+
+	local fn, err = loadstring(fixedOrErr)
+	if not fn then
+		pushError("HiddenAI Loadstring", tostring(err))
+		return false, tostring(err)
+	end
+
+	local stopped = { value = false }
+	local thread = nil
+	local runtimeFailed = false
+
+	local runOk, runErr = pcall(function()
+		thread = task.spawn(function()
+			if stopped.value then return end
+			local ok, rErr = pcall(fn)
+			if not ok and not stopped.value then
+				runtimeFailed = true
+				warn("[HiddenAI Exec]", rErr)
+				pushError("HiddenAI Runtime", tostring(rErr))
+			end
+		end)
+	end)
+	if not runOk then
+		pushError("HiddenAI Spawn", tostring(runErr))
+		return false, tostring(runErr)
+	end
+
+	task.wait(0.05)
+	if runtimeFailed then
+		return false, "runtime_error"
+	end
+
+	lastActivatedScript = fixedOrErr
+	sessionMemory.activeScript = string.sub(fixedOrErr, 1, 4500)
+	table.insert(executedRuns, {
+		code = fixedOrErr,
+		cleanup = function()
+			stopped.value = true
+			if thread then pcall(function() task.cancel(thread) end) end
+		end,
+	})
+	return true, "ok"
+end
+
+-- Forge-grade proxy parser & retry/backoff
+local function extractProxyReply(rawBody)
+	local strBody = tostring(rawBody or "")
+	local ok, dec = pcall(function() return HttpService:JSONDecode(strBody) end)
+	if ok and type(dec) == "table" then
+		for _, key in ipairs({ "reply", "text", "message", "output", "response" }) do
+			if type(dec[key]) == "string" and dec[key]:match("%S") then
+				return trim(dec[key]), nil
+			end
+		end
+
+		if type(dec.data) == "table" then
+			for _, key in ipairs({ "reply", "text", "message", "output", "response" }) do
+				if type(dec.data[key]) == "string" and dec.data[key]:match("%S") then
+					return trim(dec.data[key]), nil
+				end
+			end
+		end
+
+		local parts = dec.candidates and dec.candidates[1] and dec.candidates[1].content and dec.candidates[1].content.parts
+		if type(parts) == "table" then
+			local chunks = {}
+			for _, p in ipairs(parts) do
+				if type(p) == "table" and type(p.text) == "string" and p.thought ~= true then
+					table.insert(chunks, p.text)
+				end
+			end
+			local joined = table.concat(chunks, "")
+			if joined:match("%S") then return trim(joined), nil end
+		end
+
+		if dec.error then
+			local errMsg = type(dec.error) == "table" and (dec.error.message or HttpService:JSONEncode(dec.error)) or tostring(dec.error)
+			return nil, errMsg
+		end
+	end
+	if strBody:match("%S") then
+		return trim(strBody), nil
+	end
+	return nil, "empty response body"
+end
+
+local function isRetryableHttpCode(code)
+	return code == 429 or code == 500 or code == 502 or code == 503 or code == 504
+end
+
+local function postUrlOnce(url, payload)
+	local body = HttpService:JSONEncode(payload)
+	local headers = { ["Content-Type"] = "application/json" }
+	local req = getReq()
+
+	if req then
+		local ok, res = pcall(function()
+			return req({ Url = url, Method = "POST", Headers = headers, Body = body })
+		end)
+		if ok and type(res) == "table" then
+			local code = tonumber(res.StatusCode or res.status or 0) or 0
+			local raw = tostring(res.Body or "")
+			if code >= 200 and code < 300 then
+				return true, code, raw, false
+			end
+			return false, code, raw, isRetryableHttpCode(code)
+		end
+		local errStr = tostring(res)
+		logDebug("req error on", url, ":", errStr)
+		return false, 0, errStr, true
+	end
+
+	if type(HttpService.RequestAsync) == "function" then
+		local ok, res = pcall(function()
+			return HttpService:RequestAsync({ Url = url, Method = "POST", Headers = headers, Body = body })
+		end)
+		if ok and type(res) == "table" then
+			local code = tonumber(res.StatusCode or 0) or 0
+			local raw = tostring(res.Body or "")
+			if code >= 200 and code < 300 then
+				return true, code, raw, false
+			end
+			return false, code, raw, isRetryableHttpCode(code)
+		end
+		return false, 0, tostring(res), true
+	end
+	return false, 0, "no HTTP transport available", false
+end
+
+local function formatSessionMemory()
+	if #sessionMemory.entries == 0 then return "None" end
+	local parts = {}
+	for i, e in ipairs(sessionMemory.entries) do
+		table.insert(parts, string.format("%d.%s:%s", i, e.kind, e.prompt))
+	end
+	return table.concat(parts, " | ")
+end
+
+local function recordSession(promptText, kind)
+	if kind then sessionMemory.lastKind = kind end
+	table.insert(sessionMemory.entries, {
+		prompt = tostring(promptText),
+		kind = tostring(kind or sessionMemory.lastKind or "chat"),
+	})
+	while #sessionMemory.entries > 6 do
+		table.remove(sessionMemory.entries, 1)
+	end
+end
+
+local function askGemini(speaker, text)
+	local cleanHist = {}
+	for i = math.max(1, #chatHistory - 4), #chatHistory do
+		table.insert(cleanHist, chatHistory[i])
+	end
+
+	local memNote = "[SessionMemory: " .. formatSessionMemory() .. "]"
+	local prevNote = sessionMemory.activeScript ~= ""
+		and ("\nActiveScript (PATCH/EXTEND, keep cleanup):\n" .. string.sub(sessionMemory.activeScript, 1, 2000))
+		or ""
+
+	local payload = {
+		model = MODEL_NAME,
+		systemInstruction = SYSTEM_PROMPT,
+		history = cleanHist,
+		prompt = string.format('%s Player "%s" said: %s%s', memNote, speaker, text, prevNote),
+		maxOutputTokens = MAX_OUTPUT_TOKENS,
+	}
+
+	local base = string.gsub(VERCEL_BASE_URL, "/+$", "")
+	local backoffs = { 0.6, 1.4 }
+	local lastErr = "no response"
+
+	for _, path in ipairs(PROXY_PATHS) do
+		local url = base .. path
+		for attempt = 1, 3 do
+			local startedAt = os.clock()
+			local okHttp, status, rawBody, retryable = postUrlOnce(url, payload)
+			local elapsed = math.floor((os.clock() - startedAt) * 1000)
+			logDebug("POST", url, "try", attempt, "-> status:", status, "len:", #rawBody, "ms:", elapsed)
+
+			if okHttp then
+				local reply, parseErr = extractProxyReply(rawBody)
+				if reply and reply ~= "" then
+					return reply
+				end
+				lastErr = string.format("HTTP %d parse/empty: %s", status, tostring(parseErr or rawBody))
+				pushError("Proxy Parse", lastErr)
+				break
+			end
+
+			lastErr = string.format("HTTP %d try %d (%dms): %s", status, attempt, elapsed, rawBody)
+			if not retryable or attempt == 3 then
+				pushError("Proxy HTTP", lastErr)
+				break
+			end
+			task.wait(backoffs[attempt] or 1.0)
+		end
+	end
+
+	logDebug("askGemini failed:", lastErr)
+	return nil, lastErr
+end
+
+local function pickChannel(preferredName)
+	local channels = TextChatService:FindFirstChild("TextChannels")
+	if not channels then return nil end
+
+	for _, name in ipairs({ preferredName, "RBXGeneral", "General", "Here", "Global" }) do
+		if name and name ~= "" then
+			local ch = channels:FindFirstChild(name)
+			if ch and ch:IsA("TextChannel") then
+				return ch
+			end
+		end
+	end
+	for _, ch in ipairs(channels:GetChildren()) do
+		if ch:IsA("TextChannel") then return ch end
+	end
+	return nil
+end
+
+local function showPrivateLocalChat(line, preferredChannel)
+	local ch = pickChannel(preferredChannel)
+	if ch and type(ch.DisplaySystemMessage) == "function" then
+		local ok = pcall(function()
+			ch:DisplaySystemMessage("[PRIVATE] " .. line)
+		end)
+		if ok then return true end
+	end
+	print("[AI-Private]", line)
+	return true
+end
+
+local function sendChatAsMe(line, preferredChannel)
+	if privateChatMode then
+		return showPrivateLocalChat(line, preferredChannel)
+	end
+
+	echoGuard[line] = true
+	task.delay(12, function() echoGuard[line] = nil end)
+
+	local ch = pickChannel(preferredChannel)
+	if ch then
+		local ok, err = pcall(function() ch:SendAsync(line) end)
+		logDebug("SendAsync on", ch.Name, "ok:", ok, err or "")
+		if ok then return true end
+		pushError("Chat SendAsync", tostring(err))
+	end
+
+	local legacy = ReplicatedStorage:FindFirstChild("DefaultChatSystemChatEvents")
+	local sayReq = legacy and legacy:FindFirstChild("SayMessageRequest")
+	if sayReq and sayReq:IsA("RemoteEvent") then
+		local ok, err = pcall(function() sayReq:FireServer(line, "All") end)
+		if ok then return true end
+		pushError("Legacy Chat", tostring(err))
+	end
+	return false
+end
+
+-- Hide your own prompt messages locally in Private mode (best-effort client-side)
+local function hookPrivateChatHiding()
+	local ok = pcall(function()
+		TextChatService.OnIncomingMessage = function(msg)
+			local props = Instance.new("TextChatMessageProperties")
+			if privateChatMode and msg.TextSource and msg.TextSource.UserId == localPlayer.UserId then
+				local txt = tostring(msg.Text or "")
+				if privateHiddenPrompts[txt] or string.find(txt, BOT_PREFIX, 1, true) == 1 then
+					props.Text = ""
+					props.PrefixText = ""
+					return props
+				end
+				-- In private mode, hide your own outgoing prompt line so others/chat don't show it
+				props.Text = ""
+				props.PrefixText = ""
+				return props
+			end
+			return props
+		end
+	end)
+	if not ok then
+		logDebug("OnIncomingMessage hook not available in this build")
+	end
+end
+hookPrivateChatHiding()
+
+-- Anti-glitch Circle Avatar Toggle + Privacy Button + ERR Button + Copy Script Button + Modals
+local circleGui = nil
+local circleButton = nil
+local circleStroke = nil
+local circleImage = nil
+local circleBadge = nil
+local holdTooltip = nil
+local cachedHeadshotUrl = nil
+local holdToken = 0
+local holdTriggered = false
+
+local function fetchLocalHeadshot()
+	if cachedHeadshotUrl then return cachedHeadshotUrl end
+	if not localPlayer then return "" end
+	local ok, url = pcall(function()
+		local content, isReady = Players:GetUserThumbnailAsync(
+			localPlayer.UserId,
+			Enum.ThumbnailType.HeadShot,
+			Enum.ThumbnailSize.Size100x100
+		)
+		return isReady and content or content
+	end)
+	if ok and type(url) == "string" and url ~= "" then
+		cachedHeadshotUrl = url
+		return url
+	end
+	return ""
+end
+
+local function styleCircleToggle()
+	if circleImage then
+		local url = fetchLocalHeadshot()
+		if url ~= "" and circleImage.Image ~= url then
+			circleImage.Image = url
+		end
+		circleImage.ImageColor3 = onlyMeMode and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(185, 195, 210)
+	end
+	if circleStroke then
+		circleStroke.Color = onlyMeMode and Color3.fromRGB(52, 211, 118) or Color3.fromRGB(130, 140, 160)
+		circleStroke.Thickness = onlyMeMode and 3 or 2
+	end
+	if circleBadge then
+		circleBadge.Text = onlyMeMode and "ON" or "OFF"
+		circleBadge.BackgroundColor3 = onlyMeMode and Color3.fromRGB(32, 145, 78) or Color3.fromRGB(45, 50, 60)
+	end
+end
+
+local function refreshPrivacyUi()
+	if privacyModeBtn then
+		privacyModeBtn.Text = privateChatMode and "PRIVATE" or "PUBLIC"
+		privacyModeBtn.BackgroundColor3 = privateChatMode and Color3.fromRGB(108, 56, 195) or Color3.fromRGB(34, 96, 165)
+	end
+	if privateBtnRef then
+		privateBtnRef.BackgroundColor3 = privateChatMode and Color3.fromRGB(46, 148, 86) or Color3.fromRGB(34, 38, 48)
+	end
+	if publicBtnRef then
+		publicBtnRef.BackgroundColor3 = (not privateChatMode) and Color3.fromRGB(46, 148, 86) or Color3.fromRGB(34, 38, 48)
+	end
+end
+
+local function setPrivateChatMode(isPrivate, sourceTag)
+	privateChatMode = (isPrivate == true)
+	refreshPrivacyUi()
+	logDebug("privateChatMode ->", tostring(privateChatMode), "via", sourceTag or "ui")
+end
+
+local function setOnlyMeMode(newValue, sourceTag)
+	local now = os.clock()
+	if (now - lastUserToggleAt) < TOGGLE_DEBOUNCE then
+		return
+	end
+	lastUserToggleAt = now
+	onlyMeMode = (newValue == true)
+	styleCircleToggle()
+	logDebug("onlyMeMode ->", tostring(onlyMeMode), "via", sourceTag or "toggle")
+end
+
+local function getTopbarUiParent()
+	local parentRoot = nil
+	pcall(function()
+		if gethui then
+			parentRoot = gethui()
+		end
+	end)
+	if not parentRoot and localPlayer then
+		parentRoot = localPlayer:FindFirstChildOfClass("PlayerGui")
+	end
+	if not parentRoot then
+		pcall(function() parentRoot = CoreGui end)
+	end
+	return parentRoot
+end
+
+local function hideHoldTooltip()
+	if holdTooltip then
+		holdTooltip.Visible = false
+	end
+end
+
+local function showHoldTooltip()
+	if not holdTooltip or not circleButton then return end
+	holdTooltip.Text = HOLD_TOOLTIP_TEXT
+	holdTooltip.Visible = true
+end
+
+local function rebuildErrorViewerRows()
+	if not errorScroll or not errorListLayout then return end
+	for _, child in ipairs(errorScroll:GetChildren()) do
+		if child:IsA("Frame") or child:IsA("TextLabel") then
+			child:Destroy()
+		end
+	end
+
+	if #errorLogs == 0 then
+		local emptyLbl = Instance.new("TextLabel")
+		emptyLbl.Name = "EmptyLabel"
+		emptyLbl.Size = UDim2.new(1, -12, 0, 36)
+		emptyLbl.BackgroundTransparency = 1
+		emptyLbl.Text = "No errors recorded yet."
+		emptyLbl.TextColor3 = Color3.fromRGB(165, 175, 190)
+		emptyLbl.Font = Enum.Font.GothamMedium
+		emptyLbl.TextSize = 12
+		emptyLbl.TextXAlignment = Enum.TextXAlignment.Left
+		emptyLbl.Parent = errorScroll
+		errorScroll.CanvasSize = UDim2.fromOffset(0, 44)
+		return
+	end
+
+	local totalHeight = 0
+	for i, entry in ipairs(errorLogs) do
+		local fullText = string.format("[%s] (%s)\n%s", entry.time, entry.source, entry.detail)
+
+		local card = Instance.new("Frame")
+		card.Name = "Err_" .. tostring(i)
+		card.BackgroundColor3 = Color3.fromRGB(24, 27, 34)
+		card.BorderSizePixel = 0
+		card.Parent = errorScroll
+
+		local cCorner = Instance.new("UICorner")
+		cCorner.CornerRadius = UDim.new(0, 8)
+		cCorner.Parent = card
+
+		local cStroke = Instance.new("UIStroke")
+		cStroke.Color = Color3.fromRGB(95, 42, 48)
+		cStroke.Thickness = 1
+		cStroke.Parent = card
+
+		local txt = Instance.new("TextLabel")
+		txt.Size = UDim2.new(1, -16, 1, -12)
+		txt.Position = UDim2.fromOffset(8, 6)
+		txt.BackgroundTransparency = 1
+		txt.Text = fullText
+		txt.TextColor3 = Color3.fromRGB(248, 224, 226)
+		txt.Font = Enum.Font.Code
+		txt.TextSize = 11
+		txt.TextWrapped = true
+		txt.TextXAlignment = Enum.TextXAlignment.Left
+		txt.TextYAlignment = Enum.TextYAlignment.Top
+		txt.Parent = card
+
+		local cardW = math.max(260, errorScroll.AbsoluteSize.X - 18)
+		local bounds = TextService:GetTextSize(
+			fullText,
+			11,
+			Enum.Font.Code,
+			Vector2.new(cardW - 16, 100000)
+		)
+		local cardH = math.max(36, math.ceil(bounds.Y) + 18)
+		card.Size = UDim2.new(1, -12, 0, cardH)
+		totalHeight += cardH + 8
+	end
+
+	errorScroll.CanvasSize = UDim2.fromOffset(0, math.max(totalHeight + 12, errorScroll.AbsoluteSize.Y))
+end
+
+refreshErrorViewer = rebuildErrorViewerRows
+
+local function ensureCircleAvatarToggle()
+	local parentRoot = getTopbarUiParent()
+	if not parentRoot then return end
+
+	if circleGui and circleGui.Parent then
+		styleCircleToggle()
+		updateErrorBadge()
+		refreshPrivacyUi()
+		return
+	end
+
+	local sg = Instance.new("ScreenGui")
+	sg.Name = "ParadoxCircleToggleGui"
+	sg.ResetOnSpawn = false
+	sg.IgnoreGuiInset = true
+	sg.DisplayOrder = 2147483647
+	sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+	local okParent = pcall(function() sg.Parent = parentRoot end)
+	if not okParent and localPlayer then
+		local pg = localPlayer:FindFirstChildOfClass("PlayerGui")
+		if pg then sg.Parent = pg end
+	end
+
+	-- Safe upper-right clear zone (never center screen)
+	local btn = Instance.new("ImageButton")
+	btn.Name = "ParadoxAvatarToggle"
+	btn.AnchorPoint = Vector2.new(1, 0)
+	btn.Size = UDim2.fromOffset(38, 38)
+	btn.Position = UDim2.new(1, -18, 0, 68)
+	btn.BackgroundColor3 = Color3.fromRGB(32, 35, 42)
+	btn.BorderSizePixel = 0
+	btn.Active = true
+	btn.AutoButtonColor = false
+	btn.Parent = sg
+
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+	local stroke = Instance.new("UIStroke", btn)
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	stroke.Thickness = 2
+	stroke.Color = Color3.fromRGB(130, 140, 160)
+
+	local img = Instance.new("ImageLabel")
+	img.Name = "Headshot"
+	img.Size = UDim2.fromScale(1, 1)
+	img.BackgroundTransparency = 1
+	img.ScaleType = Enum.ScaleType.Crop
+	img.Parent = btn
+	Instance.new("UICorner", img).CornerRadius = UDim.new(1, 0)
+
+	local badge = Instance.new("TextLabel")
+	badge.Name = "ModeBadge"
+	badge.AnchorPoint = Vector2.new(0.5, 1)
+	badge.Position = UDim2.new(0.5, 0, 1, 4)
+	badge.Size = UDim2.fromOffset(32, 12)
+	badge.Font = Enum.Font.GothamBold
+	badge.TextSize = 8
+	badge.TextColor3 = Color3.fromRGB(255, 255, 255)
+	badge.BorderSizePixel = 0
+	badge.Parent = btn
+	Instance.new("UICorner", badge).CornerRadius = UDim.new(1, 0)
+
+	local errBtn = Instance.new("TextButton")
+	errBtn.Name = "ParadoxErrorBtn"
+	errBtn.AnchorPoint = Vector2.new(1, 0)
+	errBtn.Position = UDim2.new(1, -64, 0, 74)
+	errBtn.Size = UDim2.fromOffset(56, 26)
+	errBtn.Font = Enum.Font.GothamBold
+	errBtn.TextSize = 10
+	errBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	errBtn.BorderSizePixel = 0
+	errBtn.Parent = sg
+	Instance.new("UICorner", errBtn).CornerRadius = UDim.new(0, 8)
+
+	local privBtn = Instance.new("TextButton")
+	privBtn.Name = "ParadoxPrivacyBtn"
+	privBtn.AnchorPoint = Vector2.new(1, 0)
+	privBtn.Position = UDim2.new(1, -126, 0, 74)
+	privBtn.Size = UDim2.fromOffset(66, 26)
+	privBtn.Font = Enum.Font.GothamBold
+	privBtn.TextSize = 10
+	privBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	privBtn.BorderSizePixel = 0
+	privBtn.Parent = sg
+	Instance.new("UICorner", privBtn).CornerRadius = UDim.new(0, 8)
+
+	local copyBtn = Instance.new("TextButton")
+	copyBtn.Name = "ParadoxCopyScriptBtn"
+	copyBtn.AnchorPoint = Vector2.new(1, 0)
+	copyBtn.Position = UDim2.new(1, -198, 0, 74)
+	copyBtn.Size = UDim2.fromOffset(72, 26)
+	copyBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 68)
+	copyBtn.Text = "COPY LUA"
+	copyBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	copyBtn.Font = Enum.Font.GothamBold
+	copyBtn.TextSize = 10
+	copyBtn.BorderSizePixel = 0
+	copyBtn.Parent = sg
+	Instance.new("UICorner", copyBtn).CornerRadius = UDim.new(0, 8)
+
+	copyBtn.MouseButton1Click:Connect(function()
+		if lastActivatedScript == "" then
+			copyBtn.Text = "NO LUA"
+			task.delay(1.4, function() copyBtn.Text = "COPY LUA" end)
+			return
+		end
+		local ok = copyToClipboard(lastActivatedScript)
+		copyBtn.Text = ok and "COPIED" or "PRINTED"
+		task.delay(1.5, function() copyBtn.Text = "COPY LUA" end)
+	end)
+
+	local tip = Instance.new("TextLabel")
+	tip.Name = "HoldTooltip"
+	tip.AnchorPoint = Vector2.new(1, 0)
+	tip.Position = UDim2.new(1, -278, 0, 68)
+	tip.Size = UDim2.fromOffset(250, 44)
+	tip.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+	tip.TextColor3 = Color3.fromRGB(240, 242, 248)
+	tip.Font = Enum.Font.GothamMedium
+	tip.TextSize = 11
+	tip.TextWrapped = true
+	tip.Visible = false
+	tip.ZIndex = 25
+	tip.Parent = sg
+	Instance.new("UICorner", tip).CornerRadius = UDim.new(0, 8)
+
+	-- Private / Public Selector Modal (auto-sized footer so text never clips out the bottom)
+	local pModal = Instance.new("Frame")
+	pModal.Name = "ParadoxPrivacyModal"
+	pModal.AnchorPoint = Vector2.new(0.5, 0.5)
+	pModal.Position = UDim2.fromScale(0.5, 0.5)
+	pModal.Size = UDim2.fromOffset(312, 168)
+	pModal.BackgroundColor3 = Color3.fromRGB(16, 18, 24)
+	pModal.BorderSizePixel = 0
+	pModal.Visible = false
+	pModal.ZIndex = 55
+	pModal.Parent = sg
+
+	Instance.new("UICorner", pModal).CornerRadius = UDim.new(0, 12)
+	local pStroke = Instance.new("UIStroke", pModal)
+	pStroke.Color = Color3.fromRGB(85, 95, 118)
+
+	local pHeader = Instance.new("TextLabel")
+	pHeader.Size = UDim2.new(1, -48, 0, 38)
+	pHeader.Position = UDim2.fromOffset(12, 0)
+	pHeader.BackgroundTransparency = 1
+	pHeader.Text = "Chat Visibility"
+	pHeader.TextColor3 = Color3.fromRGB(242, 244, 248)
+	pHeader.Font = Enum.Font.GothamBold
+	pHeader.TextSize = 13
+	pHeader.TextXAlignment = Enum.TextXAlignment.Left
+	pHeader.ZIndex = 56
+	pHeader.Parent = pModal
+
+	local pClose = Instance.new("TextButton")
+	pClose.Size = UDim2.fromOffset(26, 26)
+	pClose.Position = UDim2.new(1, -34, 0, 6)
+	pClose.BackgroundColor3 = Color3.fromRGB(190, 48, 58)
+	pClose.Text = "X"
+	pClose.TextColor3 = Color3.fromRGB(255, 255, 255)
+	pClose.Font = Enum.Font.GothamBlack
+	pClose.TextSize = 12
+	pClose.ZIndex = 57
+	pClose.Parent = pModal
+	Instance.new("UICorner", pClose).CornerRadius = UDim.new(0, 6)
+
+	local choosePrivate = Instance.new("TextButton")
+	choosePrivate.Name = "PrivateBtn"
+	choosePrivate.Size = UDim2.new(0.44, 0, 0, 44)
+	choosePrivate.Position = UDim2.new(0.04, 0, 0, 48)
+	choosePrivate.Text = "Private"
+	choosePrivate.TextColor3 = Color3.fromRGB(255, 255, 255)
+	choosePrivate.Font = Enum.Font.GothamBold
+	choosePrivate.TextSize = 13
+	choosePrivate.ZIndex = 57
+	choosePrivate.Parent = pModal
+	Instance.new("UICorner", choosePrivate).CornerRadius = UDim.new(0, 8)
+
+	local choosePublic = Instance.new("TextButton")
+	choosePublic.Name = "PublicBtn"
+	choosePublic.Size = UDim2.new(0.44, 0, 0, 44)
+	choosePublic.Position = UDim2.new(0.52, 0, 0, 48)
+	choosePublic.Text = "Public"
+	choosePublic.TextColor3 = Color3.fromRGB(255, 255, 255)
+	choosePublic.Font = Enum.Font.GothamBold
+	choosePublic.TextSize = 13
+	choosePublic.ZIndex = 57
+	choosePublic.Parent = pModal
+	Instance.new("UICorner", choosePublic).CornerRadius = UDim.new(0, 8)
+
+	local pSub = Instance.new("TextLabel")
+	pSub.Size = UDim2.new(1, -24, 0, 52)
+	pSub.Position = UDim2.fromOffset(12, 102)
+	pSub.BackgroundTransparency = 1
+	pSub.Text = "Private: hides your chat & AI replies from others. Public: everyone sees."
+	pSub.TextColor3 = Color3.fromRGB(165, 175, 192)
+	pSub.Font = Enum.Font.Gotham
+	pSub.TextSize = 10
+	pSub.TextWrapped = true
+	pSub.TextYAlignment = Enum.TextYAlignment.Top
+	pSub.ZIndex = 56
+	pSub.Parent = pModal
+
+	pClose.MouseButton1Click:Connect(function() pModal.Visible = false end)
+	choosePrivate.MouseButton1Click:Connect(function()
+		setPrivateChatMode(true, "modal_private")
+		pModal.Visible = false
+	end)
+	choosePublic.MouseButton1Click:Connect(function()
+		setPrivateChatMode(false, "modal_public")
+		pModal.Visible = false
+	end)
+	privBtn.MouseButton1Click:Connect(function()
+		pModal.Visible = not pModal.Visible
+	end)
+
+	-- Full Uncut Error Viewer Modal
+	local modal = Instance.new("Frame")
+	modal.Name = "ParadoxErrorModal"
+	modal.AnchorPoint = Vector2.new(0.5, 0.5)
+	modal.Position = UDim2.fromScale(0.5, 0.5)
+	modal.Size = UDim2.new(0.86, 0, 0.72, 0)
+	modal.BackgroundColor3 = Color3.fromRGB(14, 16, 21)
+	modal.BorderSizePixel = 0
+	modal.Visible = false
+	modal.ZIndex = 50
+	modal.Parent = sg
+
+	local mConstraint = Instance.new("UISizeConstraint")
+	mConstraint.MaxSize = Vector2.new(720, 520)
+	mConstraint.MinSize = Vector2.new(280, 200)
+	mConstraint.Parent = modal
+	Instance.new("UICorner", modal).CornerRadius = UDim.new(0, 12)
+	local mStroke = Instance.new("UIStroke", modal)
+	mStroke.Color = Color3.fromRGB(82, 92, 112)
+
+	local header = Instance.new("Frame")
+	header.Name = "Header"
+	header.Size = UDim2.new(1, 0, 0, 40)
+	header.BackgroundColor3 = Color3.fromRGB(22, 25, 33)
+	header.BorderSizePixel = 0
+	header.ZIndex = 52
+	header.Parent = modal
+	Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.Position = UDim2.fromOffset(14, 0)
+	titleLbl.Size = UDim2.new(1, -120, 1, 0)
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Text = "All Errors (Uncut)"
+	titleLbl.TextColor3 = Color3.fromRGB(242, 244, 248)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.ZIndex = 53
+	titleLbl.Parent = header
+
+	local clearBtn = Instance.new("TextButton")
+	clearBtn.Name = "ClearErrors"
+	clearBtn.AnchorPoint = Vector2.new(1, 0.5)
+	clearBtn.Position = UDim2.new(1, -46, 0.5, 0)
+	clearBtn.Size = UDim2.fromOffset(56, 26)
+	clearBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 68)
+	clearBtn.Text = "Clear"
+	clearBtn.TextColor3 = Color3.fromRGB(240, 242, 248)
+	clearBtn.Font = Enum.Font.GothamBold
+	clearBtn.TextSize = 11
+	clearBtn.ZIndex = 53
+	clearBtn.Parent = header
+	Instance.new("UICorner", clearBtn).CornerRadius = UDim.new(0, 6)
+
+	local closeX = Instance.new("TextButton")
+	closeX.Name = "CloseX"
+	closeX.AnchorPoint = Vector2.new(1, 0.5)
+	closeX.Position = UDim2.new(1, -10, 0.5, 0)
+	closeX.Size = UDim2.fromOffset(28, 28)
+	closeX.BackgroundColor3 = Color3.fromRGB(190, 48, 58)
+	closeX.Text = "X"
+	closeX.TextColor3 = Color3.fromRGB(255, 255, 255)
+	closeX.Font = Enum.Font.GothamBlack
+	closeX.TextSize = 13
+	closeX.ZIndex = 54
+	closeX.Parent = header
+	Instance.new("UICorner", closeX).CornerRadius = UDim.new(0, 6)
+
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Name = "ErrorScroll"
+	scroll.Position = UDim2.fromOffset(10, 48)
+	scroll.Size = UDim2.new(1, -20, 1, -58)
+	scroll.BackgroundTransparency = 1
+	scroll.ScrollBarThickness = 6
+	scroll.CanvasSize = UDim2.fromOffset(0, 0)
+	scroll.ZIndex = 52
+	scroll.Parent = modal
+
+	local listLayout = Instance.new("UIListLayout")
+	listLayout.Padding = UDim.new(0, 8)
+	listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	listLayout.Parent = scroll
+
+	closeX.MouseButton1Click:Connect(function() modal.Visible = false end)
+	clearBtn.MouseButton1Click:Connect(function()
+		table.clear(errorLogs)
+		updateErrorBadge()
+		rebuildErrorViewerRows()
+	end)
+	errBtn.MouseButton1Click:Connect(function()
+		modal.Visible = not modal.Visible
+		if modal.Visible then rebuildErrorViewerRows() end
+	end)
+
+	btn.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			holdToken += 1
+			holdTriggered = false
+			local myToken = holdToken
+			local startPos = input.Position
+
+			local moveConn
+			moveConn = input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.Change then
+					local delta = (input.Position - startPos).Magnitude
+					if delta > HOLD_MOVE_CANCEL_PX then
+						holdToken += 1
+						hideHoldTooltip()
+						if moveConn then moveConn:Disconnect() end
+					end
+				end
+			end)
+
+			task.delay(HOLD_TOOLTIP_DELAY, function()
+				if myToken == holdToken and (input.UserInputState == Enum.UserInputState.Begin or input.UserInputState == Enum.UserInputState.Change) then
+					holdTriggered = true
+					showHoldTooltip()
+				end
+			end)
+		end
+	end)
+
+	local function finishHold()
+		holdToken += 1
+		local capturedToken = holdToken
+		task.delay(1.8, function()
+			if holdToken == capturedToken then
+				hideHoldTooltip()
+			end
+		end)
+	end
+
+	btn.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+			local wasHold = holdTriggered
+			finishHold()
+			if not wasHold then
+				setOnlyMeMode(not onlyMeMode, "circle_tap")
+			end
+		end
+	end)
+
+	circleGui = sg
+	circleButton = btn
+	circleStroke = stroke
+	circleImage = img
+	circleBadge = badge
+	holdTooltip = tip
+	errorBadgeBtn = errBtn
+	errorModal = modal
+	errorScroll = scroll
+	errorListLayout = listLayout
+	privacyModeBtn = privBtn
+	privacyModal = pModal
+	privateBtnRef = choosePrivate
+	publicBtnRef = choosePublic
+	copyScriptBtn = copyBtn
+
+	styleCircleToggle()
+	updateErrorBadge()
+	refreshPrivacyUi()
+	rebuildErrorViewerRows()
+end
+
+task.spawn(function()
+	fetchLocalHeadshot()
+	ensureCircleAvatarToggle()
+	while task.wait(3) do
+		ensureCircleAvatarToggle()
+		styleCircleToggle()
+		updateErrorBadge()
+		refreshPrivacyUi()
+	end
+end)
+
+TextChatService.MessageReceived:Connect(function(msg)
+	local source = msg.TextSource
+	if not source then return end
+
+	local sender = Players:GetPlayerByUserId(source.UserId)
+	if not sender then return end
+
+	local rawText = tostring(msg.Text or "")
+	if rawText == "" then return end
+
+	local msgChannelName = msg.TextChannel and msg.TextChannel.Name or nil
+
+	if sender == localPlayer then
+		local cmd = string.lower(trim(rawText))
+		if cmd == "/aibot off" then enabled = false; return end
+		if cmd == "/aibot on" then enabled = true; return end
+		if cmd == "/aibot private" then
+			setPrivateChatMode(true, "cmd_private")
+			sendChatAsMe(BOT_PREFIX .. " private chat enabled", msgChannelName)
+			return
+		end
+		if cmd == "/aibot public" then
+			setPrivateChatMode(false, "cmd_public")
+			sendChatAsMe(BOT_PREFIX .. " public chat enabled", msgChannelName)
+			return
+		end
+		if cmd == "/aibot onlyme" or cmd == "/aibot me" then
+			setOnlyMeMode(true, "cmd_onlyme")
+			sendChatAsMe(BOT_PREFIX .. " only replying to you", msgChannelName)
+			return
+		end
+		if cmd == "/aibot all" or cmd == "/aibot near" then
+			setOnlyMeMode(false, "cmd_all")
+			sendChatAsMe(BOT_PREFIX .. " replying to 0-10 studs + you", msgChannelName)
+			return
+		end
+		if cmd == "/aibot errors" then
+			ensureCircleAvatarToggle()
+			if errorModal then
+				errorModal.Visible = true
+				rebuildErrorViewerRows()
+			end
+			return
+		end
+		if cmd == "/aibot diagui" then
+			ensureCircleAvatarToggle()
+			logDebug("private:", tostring(privateChatMode), "onlyMeMode:", tostring(onlyMeMode), "errors:", #errorLogs)
+			return
+		end
+		if cmd == "/aibot unexec" or cmd == "/aibot clear" then
+			unexecuteAll()
+			sessionMemory.activeScript = ""
+			sendChatAsMe(BOT_PREFIX .. " scripts cleared 👍", msgChannelName)
+			return
+		end
+		if cmd == "/aibot ping" then
+			sendChatAsMe(BOT_PREFIX .. " online 😎", msgChannelName)
+			return
+		end
+	end
+
+	if not enabled then return end
+	if busy and (os.clock() - busySince) < BUSY_TIMEOUT_SECONDS then return end
+	if echoGuard[rawText] or string.find(rawText, BOT_PREFIX, 1, true) == 1 then return end
+	if string.find(rawText, "#", 1, true) then return end
+	if not isInRange(sender) then return end
+	if os.clock() - lastReplyAt < COOLDOWN_SECONDS then return end
+
+	if privateChatMode and sender == localPlayer then
+		privateHiddenPrompts[rawText] = true
+		task.delay(10, function() privateHiddenPrompts[rawText] = nil end)
+	end
+
+	busy = true
+	busySince = os.clock()
+	lastReplyAt = os.clock()
+
+	task.spawn(function()
+		local okRun, runErr = pcall(function()
+			local safeSpeaker = sanitizeChatLine(sender.DisplayName, false)
+			if safeSpeaker == "" then safeSpeaker = "you" end
+
+			local rawReply, askErr = askGemini(safeSpeaker, rawText)
+			if rawReply and rawReply ~= "" then
+				local blocks = extractLuaBlocks(rawReply)
+				local executedAny = false
+				for _, codeBlock in ipairs(blocks) do
+					local okExec = executeHiddenLua(codeBlock)
+					if okExec then
+						executedAny = true
+					end
+				end
+
+				local textOnly = stripCodeBlocksForChat(rawReply)
+				local safeChat = sanitizeChatLine(textOnly, true)
+				if safeChat == "" then
+					if executedAny then
+						safeChat = "got it " .. pickEmote()
+					elseif #blocks > 0 then
+						safeChat = "couldn't run that " .. pickEmote()
+					else
+						safeChat = "got it " .. pickEmote()
+					end
+				end
+
+				recordSession(rawText, executedAny and "exec" or "chat")
+				table.insert(chatHistory, { rawText, safeChat })
+				while #chatHistory > 6 do table.remove(chatHistory, 1) end
+				sendChatAsMe(string.format("%s %s: %s", BOT_PREFIX, safeSpeaker, safeChat), msgChannelName)
+			else
+				logDebug("askGemini returned nil:", tostring(askErr))
+				if FALLBACK_ON_ERROR then
+					sendChatAsMe(string.format("%s %s: here %s", BOT_PREFIX, safeSpeaker, pickEmote()), msgChannelName)
+				end
+			end
+		end)
+		if not okRun then
+			warn("[AI-Bot] task error:", runErr)
+			pushError("Task Error", tostring(runErr))
+		end
+		busy = false
+	end)
+end)
+
+logDebug("loaded. Apostrophes kept, longer anti-filter chat, private chat hiding, COPY LUA button, and fixed modal footer.")
