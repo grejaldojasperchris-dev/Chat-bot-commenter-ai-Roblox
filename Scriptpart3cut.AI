@@ -1,0 +1,55 @@
+ion() privateHiddenPrompts[rawText] = nil end)
+	end
+
+	busy = true
+	busySince = os.clock()
+	lastReplyAt = os.clock()
+
+	task.spawn(function()
+		local okRun, runErr = pcall(function()
+			local safeSpeaker = sanitizeChatLine(sender.DisplayName, false)
+			if safeSpeaker == "" then safeSpeaker = "you" end
+
+			local rawReply, askErr = askGemini(safeSpeaker, rawText)
+			if rawReply and rawReply ~= "" then
+				local blocks = extractLuaBlocks(rawReply)
+				local executedAny = false
+				for _, codeBlock in ipairs(blocks) do
+					local okExec = executeHiddenLua(codeBlock)
+					if okExec then
+						executedAny = true
+					end
+				end
+
+				local textOnly = stripCodeBlocksForChat(rawReply)
+				local safeChat = sanitizeChatLine(textOnly, true)
+				if safeChat == "" then
+					if executedAny then
+						safeChat = "got it " .. pickEmote()
+					elseif #blocks > 0 then
+						safeChat = "couldn't run that " .. pickEmote()
+					else
+						safeChat = "got it " .. pickEmote()
+					end
+				end
+
+				recordSession(rawText, executedAny and "exec" or "chat")
+				table.insert(chatHistory, { rawText, safeChat })
+				while #chatHistory > 6 do table.remove(chatHistory, 1) end
+				sendChatAsMe(string.format("%s %s: %s", BOT_PREFIX, safeSpeaker, safeChat), msgChannelName)
+			else
+				logDebug("askGemini returned nil:", tostring(askErr))
+				if FALLBACK_ON_ERROR then
+					sendChatAsMe(string.format("%s %s: here %s", BOT_PREFIX, safeSpeaker, pickEmote()), msgChannelName)
+				end
+			end
+		end)
+		if not okRun then
+			warn("[AI-Bot] task error:", runErr)
+			pushError("Task Error", tostring(runErr))
+		end
+		busy = false
+	end)
+end)
+
+logDebug("loaded. Apostrophes kept, longer anti-filter chat, private chat hiding, COPY LUA button, and fixed modal footer.")
